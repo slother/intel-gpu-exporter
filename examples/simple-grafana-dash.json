@@ -1157,7 +1157,7 @@
       ],
       "title": "iGPU według aplikacji",
       "type": "timeseries",
-      "description": "Osobne serie dla Frigate i Jellyfin. 100% odpowiada jednemu silnikowi. Wymaga monitorowania cgroups w exporterze."
+      "description": "Osobne serie dla aplikacji skonfigurowanych w exporterze. 100% odpowiada jednemu silnikowi."
     }
   ],
   "refresh": "5s",

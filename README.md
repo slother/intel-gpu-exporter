@@ -28,8 +28,10 @@ services:
 | `REFRESH_PERIOD_MS` | `10000` | Polling interval in ms for `intel_gpu_top` |
 | `DEVICE` | (all) | Specific GPU device to monitor |
 | `DEBUG` | `false` | Set to `true`, `1`, or `yes` for debug logging |
-| `FRIGATE_CGROUP` | (unset) | Exact cgroup path component for Frigate GPU usage |
-| `JELLYFIN_CGROUP` | (unset) | Exact cgroup path component for Jellyfin GPU usage |
+| `WORKLOADS` | (unset) | JSON object mapping workload names to exact cgroup path components |
+| `WORKLOAD_CONFIG` | (unset) | Path to a JSON file with the same mapping, used when `WORKLOADS` is empty or unset |
+| `FRIGATE_CGROUP` | (unset) | Frigate cgroup path component when both mapping variables are empty or unset |
+| `JELLYFIN_CGROUP` | (unset) | Jellyfin cgroup path component when both mapping variables are empty or unset |
 
 ### Configuration Examples
 
@@ -37,7 +39,7 @@ services:
 - [Grafana Alloy config](examples/alloy.river)
 - [Grafana dashboard](examples/simple-grafana-dash.json)
 
-### GPU usage by Frigate and Jellyfin
+### GPU usage by workload
 
 The host panels include all activity on the GPU observed by `intel_gpu_top`.
 The optional workload panel uses Linux DRM client counters and groups the
@@ -56,15 +58,44 @@ services:
     pid: host
     cgroup: host
     environment:
-      FRIGATE_CGROUP: frigate.slice
-      JELLYFIN_CGROUP: jellyfin.slice
+      WORKLOADS: "${WORKLOADS:-}"
 ```
+
+Set the mapping in the `.env` file beside the Compose file:
+
+```dotenv
+WORKLOADS='{"frigate":"frigate.slice","jellyfin":"jellyfin.slice"}'
+```
+
+Give new services a dedicated cgroup and add their mappings, for example
+`"plex":"plex.slice"`. To apply an environment change, recreate the exporter
+with `docker compose up -d --force-recreate intel-gpu-exporter`. The app and
+its cgroup must already be running for its GPU usage to appear.
 
 Keep the exporter's existing privileged and device settings. Host PID and
 cgroup access allow it to read the applications' `/proc/<pid>/fdinfo` and
 `/proc/<pid>/cgroup` entries. On `cgroupfs`, use dedicated parents such as
-`/frigate` and `/jellyfin` and set the variables to `frigate` and `jellyfin`.
-Use only the variable for the workload you want to measure.
+`/frigate` and `/jellyfin` and use `frigate` and `jellyfin` as the JSON values.
+
+### Reload mappings from a file
+
+For changes while the exporter is running, replace the `WORKLOADS` entry in
+the exporter's Compose environment with `WORKLOAD_CONFIG: /config/workloads.json`
+and add the read-only volume `./intel-gpu-config:/config:ro`. Create
+`intel-gpu-config/workloads.json` beside the Compose file:
+
+```json
+{
+  "frigate": "frigate.slice",
+  "jellyfin": "jellyfin.slice"
+}
+```
+
+The exporter rereads the file with each GPU sample. Editing it takes effect
+without restarting the exporter. Use `{}` in either mapping to
+disable workload metrics. An unreadable or invalid file leaves the last valid
+configuration active. Mount the directory so atomic file replacements on the
+host remain visible inside the container.
 
 `igpu_workload_engine_busy_percent{workload,device,engine}` reports sampled
 engine time. The `device` label is the PCI address and this metric covers

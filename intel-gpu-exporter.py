@@ -119,9 +119,30 @@ def drm_clients(proc_root, workloads):
     return clients
 
 
+def workloads_from_json(raw):
+    config = json.loads(raw)
+    if not isinstance(config, dict):
+        raise ValueError("expected a JSON object mapping workload names to cgroups")
+    workloads = {}
+    for name, cgroup in config.items():
+        if (
+            not name.strip()
+            or not isinstance(cgroup, str)
+            or not cgroup
+            or cgroup != cgroup.strip()
+            or "/" in cgroup
+            or cgroup in workloads
+        ):
+            raise ValueError("each workload needs a non-empty name and a distinct cgroup path component")
+        workloads[cgroup] = name
+    return workloads
+
+
 class WorkloadUsage:
-    def __init__(self, workloads, proc_root=Path("/proc")):
+    def __init__(self, workloads, config_path=None, proc_root=Path("/proc")):
+        self.config_path = config_path
         self.workloads = workloads
+        self.config_error = None
         self.proc_root = proc_root
         self.metric = Gauge(
             "igpu_workload_engine_busy_percent",
@@ -132,9 +153,26 @@ class WorkloadUsage:
         self.previous = {}
         self.sample_time = None
 
+    def reload_config(self):
+        try:
+            workloads = workloads_from_json(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            if str(error) != self.config_error:
+                logging.warning(
+                    "Could not load %s, keeping the previous workload configuration: %s",
+                    self.config_path,
+                    error,
+                )
+                self.config_error = str(error)
+        else:
+            self.workloads = workloads
+            self.config_error = None
+
     def sample(self):
+        if self.config_path is not None:
+            self.reload_config()
         sample_time = time.monotonic_ns()
-        clients = drm_clients(self.proc_root, self.workloads)
+        clients = drm_clients(self.proc_root, self.workloads) if self.workloads else {}
         if self.sample_time is not None:
             elapsed = sample_time - self.sample_time
             totals = {}
@@ -220,15 +258,29 @@ if __name__ == "__main__":
 
     device = os.getenv("DEVICE")
 
-    workloads = {}
-    for name in ("frigate", "jellyfin"):
-        cgroup = os.getenv(f"{name.upper()}_CGROUP", "").strip()
-        if not cgroup:
-            continue
-        if "/" in cgroup or cgroup in workloads:
-            raise SystemExit(f"Use a distinct cgroup name for {name.upper()}_CGROUP")
-        workloads[cgroup] = name
-    usage = WorkloadUsage(workloads) if workloads else None
+    workload_env = os.getenv("WORKLOADS")
+    workload_config = os.getenv("WORKLOAD_CONFIG")
+    usage = None
+    if workload_env:
+        try:
+            workloads = workloads_from_json(workload_env)
+        except ValueError as error:
+            raise SystemExit(f"Invalid WORKLOADS: {error}") from None
+        if workloads:
+            usage = WorkloadUsage(workloads)
+    elif workload_config:
+        usage = WorkloadUsage({}, config_path=Path(workload_config))
+    else:
+        workloads = {}
+        for name in ("frigate", "jellyfin"):
+            cgroup = os.getenv(f"{name.upper()}_CGROUP", "").strip()
+            if not cgroup:
+                continue
+            if "/" in cgroup or cgroup in workloads:
+                raise SystemExit(f"Use a distinct cgroup name for {name.upper()}_CGROUP")
+            workloads[cgroup] = name
+        if workloads:
+            usage = WorkloadUsage(workloads)
 
     start_http_server(9922)
 
