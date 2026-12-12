@@ -1,4 +1,5 @@
 from prometheus_client import start_http_server, Gauge
+from pathlib import Path
 import os
 import subprocess
 import json
@@ -64,6 +65,105 @@ igpu_rc6 = Gauge("igpu_rc6", "RC6 %")
 MAX_BUFFER_SIZE = 1_048_576  # 1 MiB
 
 
+def drm_clients(proc_root, workloads):
+    clients = {}
+    ambiguous = set()
+    for pid in proc_root.iterdir():
+        if not pid.name.isdecimal():
+            continue
+        try:
+            cgroups = (pid / "cgroup").read_text().splitlines()
+            components = {
+                part
+                for line in cgroups
+                for part in line.split(":", 2)[-1].split("/")
+            }
+            names = workloads.keys() & components
+            if len(names) != 1:
+                continue
+            workload = workloads[names.pop()]
+            files = tuple((pid / "fdinfo").iterdir())
+        except OSError:
+            continue
+
+        for fd in files:
+            try:
+                lines = fd.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            fields = {}
+            for line in lines:
+                key, _, value = line.partition(":")
+                fields[key] = value.strip()
+            if fields.get("drm-driver") not in ("i915", "xe"):
+                continue
+            device = fields.get("drm-pdev")
+            client = fields.get("drm-client-id")
+            if not device or not client:
+                continue
+            for key, value in fields.items():
+                if not key.startswith("drm-engine-") or not value.endswith(" ns"):
+                    continue
+                duration = value[:-3]
+                if not duration.isdecimal():
+                    continue
+                engine = key.removeprefix("drm-engine-")
+                identity = (device, client, engine)
+                previous_workload, previous_time = clients.get(identity, (workload, 0))
+                # Processes can share a DRM file descriptor.
+                if previous_workload != workload:
+                    ambiguous.add(identity)
+                clients[identity] = (workload, max(previous_time, int(duration)))
+    for identity in ambiguous:
+        del clients[identity]
+    return clients
+
+
+class WorkloadUsage:
+    def __init__(self, workloads, proc_root=Path("/proc")):
+        self.workloads = workloads
+        self.proc_root = proc_root
+        self.metric = Gauge(
+            "igpu_workload_engine_busy_percent",
+            "DRM engine time per workload as a percentage of one engine",
+            ["workload", "device", "engine"],
+        )
+        self.labels = set()
+        self.previous = {}
+        self.sample_time = None
+
+    def sample(self):
+        sample_time = time.monotonic_ns()
+        clients = drm_clients(self.proc_root, self.workloads)
+        if self.sample_time is not None:
+            elapsed = sample_time - self.sample_time
+            totals = {}
+            for identity, (workload, duration) in clients.items():
+                previous = self.previous.get(identity)
+                if (
+                    previous is None
+                    or previous[0] != workload
+                    or duration < previous[1]
+                ):
+                    continue
+                device, _, engine = identity
+                labels = (workload, device, engine)
+                totals[labels] = totals.get(labels, 0) + duration - previous[1]
+            for labels, duration in totals.items():
+                self.metric.labels(*labels).set(100 * duration / elapsed)
+            for labels in self.labels - totals.keys():
+                self.metric.remove(*labels)
+            self.labels = set(totals)
+        self.previous = clients
+        self.sample_time = sample_time
+
+    def reset(self):
+        self.metric.clear()
+        self.labels.clear()
+        self.previous = {}
+        self.sample_time = None
+
+
 def _engine(data, name):
     engines = data.get("engines", {})
     return engines.get(name + "/0") or engines.get(name) or {}
@@ -110,8 +210,6 @@ if __name__ == "__main__":
     debug = logging.DEBUG if os.getenv("DEBUG", "") in ("true", "1", "yes") else logging.INFO
     logging.basicConfig(format="%(asctime)s - %(message)s", level=debug)
 
-    start_http_server(9922)
-
     try:
         period = int(os.getenv("REFRESH_PERIOD_MS", "10000"))
     except (ValueError, TypeError):
@@ -121,6 +219,18 @@ if __name__ == "__main__":
         period = 10000
 
     device = os.getenv("DEVICE")
+
+    workloads = {}
+    for name in ("frigate", "jellyfin"):
+        cgroup = os.getenv(f"{name.upper()}_CGROUP", "").strip()
+        if not cgroup:
+            continue
+        if "/" in cgroup or cgroup in workloads:
+            raise SystemExit(f"Use a distinct cgroup name for {name.upper()}_CGROUP")
+        workloads[cgroup] = name
+    usage = WorkloadUsage(workloads) if workloads else None
+
+    start_http_server(9922)
 
     cmd = ["intel_gpu_top", "-J", "-s", str(period)]
     if device is not None:
@@ -157,10 +267,18 @@ if __name__ == "__main__":
                         data = json.loads(output.strip(","))
                         logging.debug(data)
                         update(data)
+                        if usage is not None:
+                            try:
+                                usage.sample()
+                            except OSError:
+                                logging.exception("Could not read DRM workload usage")
+                                usage.reset()
                         output = ""
                     except json.JSONDecodeError:
                         continue
         finally:
+            if usage is not None:
+                usage.reset()
             if process.poll() is None:
                 process.kill()
                 process.wait()

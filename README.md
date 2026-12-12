@@ -28,12 +28,51 @@ services:
 | `REFRESH_PERIOD_MS` | `10000` | Polling interval in ms for `intel_gpu_top` |
 | `DEVICE` | (all) | Specific GPU device to monitor |
 | `DEBUG` | `false` | Set to `true`, `1`, or `yes` for debug logging |
+| `FRIGATE_CGROUP` | (unset) | Exact cgroup path component for Frigate GPU usage |
+| `JELLYFIN_CGROUP` | (unset) | Exact cgroup path component for Jellyfin GPU usage |
 
 ### Configuration Examples
 
 - [Prometheus scrape config](examples/prometheus.md)
 - [Grafana Alloy config](examples/alloy.river)
 - [Grafana dashboard](examples/simple-grafana-dash.json)
+
+### GPU usage by Frigate and Jellyfin
+
+The host panels include all activity on the GPU observed by `intel_gpu_top`.
+The optional workload panel uses Linux DRM client counters and groups the
+processes in each configured cgroup, including their FFmpeg children.
+
+On Docker with the `systemd` cgroup driver, add these settings to the
+respective Compose services and recreate those containers:
+
+```yaml
+services:
+  frigate:
+    cgroup_parent: frigate.slice
+  jellyfin:
+    cgroup_parent: jellyfin.slice
+  intel-gpu-exporter:
+    pid: host
+    cgroup: host
+    environment:
+      FRIGATE_CGROUP: frigate.slice
+      JELLYFIN_CGROUP: jellyfin.slice
+```
+
+Keep the exporter's existing privileged and device settings. Host PID and
+cgroup access allow it to read the applications' `/proc/<pid>/fdinfo` and
+`/proc/<pid>/cgroup` entries. On `cgroupfs`, use dedicated parents such as
+`/frigate` and `/jellyfin` and set the variables to `frigate` and `jellyfin`.
+Use only the variable for the workload you want to measure.
+
+`igpu_workload_engine_busy_percent{workload,device,engine}` reports sampled
+engine time. The `device` label is the PCI address and this metric covers
+Intel devices exposing nanosecond engine counters, independently of `DEVICE`.
+100% represents the capacity of one engine and parallel use of multiple
+engines of the same class can exceed 100%. A series needs two consecutive
+readings of a DRM client. Short-lived clients, software transcoding and
+Jellyfin Direct Play may produce no series.
 
 ## Metrics
 
