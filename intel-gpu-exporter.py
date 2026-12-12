@@ -119,6 +119,25 @@ def drm_clients(proc_root, workloads):
     return clients
 
 
+def workloads_from_json(raw):
+    config = json.loads(raw)
+    if not isinstance(config, dict):
+        raise ValueError("expected a JSON object mapping workload names to cgroups")
+    workloads = {}
+    for name, cgroup in config.items():
+        if (
+            not name.strip()
+            or not isinstance(cgroup, str)
+            or not cgroup
+            or cgroup != cgroup.strip()
+            or "/" in cgroup
+            or cgroup in workloads
+        ):
+            raise ValueError("each workload needs a non-empty name and a distinct cgroup path component")
+        workloads[cgroup] = name
+    return workloads
+
+
 class WorkloadUsage:
     def __init__(self, workloads, config_path=None, proc_root=Path("/proc")):
         self.config_path = config_path
@@ -136,21 +155,7 @@ class WorkloadUsage:
 
     def reload_config(self):
         try:
-            config = json.loads(self.config_path.read_text(encoding="utf-8"))
-            if not isinstance(config, dict):
-                raise ValueError("expected a JSON object mapping workload names to cgroups")
-            workloads = {}
-            for name, cgroup in config.items():
-                if (
-                    not name.strip()
-                    or not isinstance(cgroup, str)
-                    or not cgroup
-                    or cgroup != cgroup.strip()
-                    or "/" in cgroup
-                    or cgroup in workloads
-                ):
-                    raise ValueError("each workload needs a non-empty name and a distinct cgroup path component")
-                workloads[cgroup] = name
+            workloads = workloads_from_json(self.config_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             if str(error) != self.config_error:
                 logging.warning(
@@ -253,9 +258,17 @@ if __name__ == "__main__":
 
     device = os.getenv("DEVICE")
 
+    workload_env = os.getenv("WORKLOADS")
     workload_config = os.getenv("WORKLOAD_CONFIG")
     usage = None
-    if workload_config:
+    if workload_env:
+        try:
+            workloads = workloads_from_json(workload_env)
+        except ValueError as error:
+            raise SystemExit(f"Invalid WORKLOADS: {error}") from None
+        if workloads:
+            usage = WorkloadUsage(workloads)
+    elif workload_config:
         usage = WorkloadUsage({}, config_path=Path(workload_config))
     else:
         workloads = {}
